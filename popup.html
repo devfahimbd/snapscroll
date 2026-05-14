@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SnapScroll</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="popup-container">
+
+    <!-- Header -->
+    <header class="header">
+      <div class="logo">
+        <img src="icons/icon32.png" alt="SnapScroll" class="logo-icon" />
+        <div class="logo-text">
+          <h1>SnapScroll</h1>
+          <span class="version">v1.0.0</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="content">
+
+      <!-- Idle State — Ready to capture -->
+      <div id="state-idle" class="state active">
+        <p class="description">Capture the entire webpage as a high-resolution image or PDF.</p>
+        <button id="btn-capture" class="btn btn-primary btn-full">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+            <circle cx="12" cy="13" r="4"/>
+          </svg>
+          Capture Full Page
+        </button>
+        <div class="shortcut-hint">
+          <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd>
+        </div>
+      </div>
+
+      <!-- Capturing State — In progress -->
+      <div id="state-capturing" class="state">
+        <div class="progress-section">
+          <div class="progress-bar-container">
+            <div id="progress-bar" class="progress-bar" style="width: 0%"></div>
+          </div>
+          <p id="progress-text" class="progress-text">Preparing...</p>
+        </div>
+        <button id="btn-cancel" class="btn btn-secondary btn-full">Cancel</button>
+      </div>
+
+      <!-- Stitching State -->
+      <div id="state-stitching" class="state">
+        <div class="spinner"></div>
+        <p class="status-text">Stitching images together...</p>
+        <p class="status-subtext">This may take a moment for long pages.</p>
+      </div>
+
+      <!-- Complete State — Ready to download -->
+      <div id="state-complete" class="state">
+        <div class="result-info">
+          <svg class="result-icon" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
+            <polyline points="22 4 12 14.01 9 11.01"/>
+          </svg>
+          <p class="result-title">Capture Complete</p>
+          <p id="result-dimensions" class="result-dimensions"></p>
+        </div>
+        <div class="download-actions">
+          <button id="btn-download-png" class="btn btn-primary btn-full">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            Download PNG
+          </button>
+          <button id="btn-download-pdf" class="btn btn-secondary btn-full">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <polyline points="14 2 14 8 20 8"/>
+              <line x1="16" y1="13" x2="8" y2="13"/>
+              <line x1="16" y1="17" x2="8" y2="17"/>
+              <polyline points="10 9 9 9 8 9"/>
+            </svg>
+            Download PDF
+          </button>
+        </div>
+        <button id="btn-new-capture" class="btn btn-ghost btn-full">New Capture</button>
+      </div>
+
+      <!-- Error State -->
+      <div id="state-error" class="state">
+        <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/>
+          <line x1="15" y1="9" x2="9" y2="15"/>
+          <line x1="9" y1="9" x2="15" y2="15"/>
+        </svg>
+        <p id="error-message" class="error-message">Something went wrong.</p>
+        <button id="btn-retry" class="btn btn-primary btn-full">Try Again</button>
+      </div>
+
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+      <span>SnapScroll &copy; 2025</span>
+    </footer>
+
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
