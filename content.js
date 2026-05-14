@@ -1,51 +1,30 @@
 /**
- * content.js — Content Script for SnapScroll
+ * content.js — Content Script for SnapScroll (Production v2)
  *
- * Injected into every web page. Responsibilities:
- * - Respond to PING for injection verification
- * - Measure full page dimensions
- * - Scroll to specific Y positions
- * - Hide UI chrome before capture, restore after
- * - Stitch frames with OVERLAP DETECTION to prevent duplication
- * - Download directly from Canvas using Blob + <a> tag
- * - Generate PDF from the stitched image
+ * Completely rewritten for reliability:
+ * - Position-based stitching using actual scroll positions (NO pixel comparison)
+ * - Pre-scroll expansion to trigger lazy-loaded content
+ * - Fixed/sticky element hiding during capture
+ * - Correct last-frame handling (no extra white space)
+ * - Conservative bottom-only trimming
+ * - Direct Blob-based download (no large data URLs in messages)
  */
 
 /* ========================================================================
    CONFIGURATION
    ======================================================================== */
 
-/** Delay (ms) to wait for lazy-loaded content after scrolling */
-const LAZY_LOAD_DELAY = 400;
-
-/** Maximum number of retry attempts for unstable scrolling */
+const LAZY_LOAD_DELAY = 500;
 const MAX_SCROLL_RETRIES = 3;
-
-/** JPEG quality for PDF image embedding */
 const PDF_JPEG_QUALITY = 0.92;
-
-/**
- * Overlap detection: how many pixel rows to sample when comparing
- * adjacent frames for overlap. Higher = more accurate, slower.
- */
-const OVERLAP_DETECT_SAMPLE_SIZE = 50;
-
-/**
- * Maximum overlap (in CSS px) to search for between adjacent frames.
- * Prevents runaway matching on repetitive content.
- */
-const MAX_OVERLAP_CSS_PX = 400;
 
 /* ========================================================================
    STATE
    ======================================================================== */
 
 const originalStyles = new Map();
-let isCapturing = false;
-
-/** The stitched Canvas stored in memory for direct download */
+const hiddenElements = []; // Elements hidden during capture
 let stitchedCanvas = null;
-
 let lastResult = null;
 
 /* ========================================================================
@@ -61,6 +40,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case "MEASURE_PAGE":
       sendResponse(measurePage());
       return false;
+
+    case "PRE_SCROLL_EXPAND":
+      handlePreScrollExpand().then(sendResponse);
+      return true;
 
     case "SCROLL_TO":
       handleScrollTo(message.y).then(sendResponse);
@@ -85,12 +68,59 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 /* ========================================================================
+   PRE-SCROLL EXPANSION
+   ======================================================================== */
+
+/**
+ * Scroll to the bottom of the page to trigger lazy-loaded content,
+ * then scroll back to top. This ensures totalHeight is accurate.
+ */
+async function handlePreScrollExpand() {
+  const originalY = window.scrollY;
+  const pageHeight = Math.max(
+    document.body.scrollHeight,
+    document.documentElement.scrollHeight,
+    document.body.offsetHeight,
+    document.documentElement.offsetHeight
+  );
+
+  // Scroll to near-bottom in steps to trigger lazy loading
+  const step = window.innerHeight;
+  let currentY = 0;
+
+  while (currentY < pageHeight) {
+    currentY += step;
+    window.scrollTo({ top: currentY, behavior: "instant" });
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  // Go to absolute bottom
+  window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+  await new Promise((r) => setTimeout(r, 500));
+
+  // Scroll back to top
+  window.scrollTo({ top: 0, behavior: "instant" });
+  await new Promise((r) => setTimeout(r, 500));
+
+  // Re-measure after expansion
+  const expandedHeight = Math.max(
+    document.body.scrollHeight,
+    document.documentElement.scrollHeight,
+    document.body.offsetHeight,
+    document.documentElement.offsetHeight
+  );
+
+  console.log(`[SnapScroll] Page expanded: ${pageHeight}px → ${expandedHeight}px`);
+
+  return { expanded: true, originalHeight: pageHeight, newHeight: expandedHeight };
+}
+
+/* ========================================================================
    PAGE MEASUREMENT
    ======================================================================== */
 
 function measurePage() {
   const dpr = window.devicePixelRatio || 1;
-
   const totalHeight = Math.max(
     document.body.scrollHeight,
     document.documentElement.scrollHeight,
@@ -98,16 +128,12 @@ function measurePage() {
     document.documentElement.offsetHeight
   );
 
-  const viewportWidth = window.innerWidth;
-  const viewportHeight = window.innerHeight;
-
   return {
     totalHeight,
-    viewportWidth,
-    viewportHeight,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
     devicePixelRatio: dpr,
     scrollY: window.scrollY,
-    scrollHeight: document.documentElement.scrollHeight,
   };
 }
 
@@ -122,8 +148,7 @@ async function handleScrollTo(targetY, retries = 0) {
     setTimeout(() => {
       const actualY = window.scrollY;
 
-      const tolerance = 50;
-      if (Math.abs(actualY - targetY) > tolerance && retries < MAX_SCROLL_RETRIES) {
+      if (Math.abs(actualY - targetY) > 50 && retries < MAX_SCROLL_RETRIES) {
         handleScrollTo(targetY, retries + 1).then(resolve);
         return;
       }
@@ -134,31 +159,51 @@ async function handleScrollTo(targetY, retries = 0) {
 }
 
 /* ========================================================================
-   CAPTURE PREPARATION
+   CAPTURE PREPARATION — Hide scrollbars + fixed/sticky elements
    ======================================================================== */
 
 function preCapture() {
-  isCapturing = true;
-
+  // 1. Hide scrollbars
+  const docOverflow = document.documentElement.style.overflow;
+  const bodyOverflow = document.body.style.overflow;
   document.documentElement.style.setProperty("overflow", "hidden", "important");
   document.body.style.setProperty("overflow", "hidden", "important");
-  originalStyles.set("docOverflow", document.documentElement.style.overflow);
-  originalStyles.set("bodyOverflow", document.body.style.overflow);
+  originalStyles.set("docOverflow", docOverflow);
+  originalStyles.set("bodyOverflow", bodyOverflow);
 
-  const scrollbarWidth =
-    window.innerWidth - document.documentElement.clientWidth;
-  if (scrollbarWidth > 0) {
-    document.documentElement.style.marginRight = `${scrollbarWidth}px`;
-    originalStyles.set(
-      "docMarginRight",
-      document.documentElement.style.marginRight
-    );
+  // Compensate for scrollbar removal
+  const scrollbarW = window.innerWidth - document.documentElement.clientWidth;
+  if (scrollbarW > 0) {
+    const oldMargin = document.documentElement.style.marginRight;
+    document.documentElement.style.marginRight = `${scrollbarW}px`;
+    originalStyles.set("docMarginRight", oldMargin);
   }
 
+  // 2. Hide fixed/sticky elements that could cause duplication
+  const allElements = document.querySelectorAll("*");
+  for (const el of allElements) {
+    try {
+      const style = window.getComputedStyle(el);
+      if ((style.position === "fixed" || style.position === "sticky") &&
+          style.display !== "none" &&
+          el.offsetWidth > 50 && el.offsetHeight > 5) {
+        // Only hide reasonably-sized elements (skip tiny badges, tooltips, etc.)
+        hiddenElements.push({
+          el,
+          oldDisplay: el.style.display,
+          oldVisibility: el.style.visibility,
+        });
+        el.style.setProperty("display", "none", "important");
+      }
+    } catch { /* skip */ }
+  }
+
+  console.log(`[SnapScroll] Hidden ${hiddenElements.length} fixed/sticky elements`);
   return true;
 }
 
 function postCapture() {
+  // Restore scrollbars
   if (originalStyles.has("docOverflow")) {
     document.documentElement.style.overflow = originalStyles.get("docOverflow");
     document.documentElement.style.removeProperty("overflow");
@@ -172,26 +217,27 @@ function postCapture() {
     document.documentElement.style.removeProperty("marginRight");
   }
   originalStyles.clear();
-  isCapturing = false;
+
+  // Restore hidden elements
+  for (const item of hiddenElements) {
+    try {
+      item.el.style.display = item.oldDisplay;
+      item.el.style.removeProperty("display");
+    } catch { /* skip */ }
+  }
+  hiddenElements.length = 0;
+
   return true;
 }
 
 /* ========================================================================
-   IMAGE STITCHING (with overlap detection)
+   IMAGE STITCHING — Position-based (NO pixel comparison)
    ======================================================================== */
 
 /**
- * Stitch multiple screenshot frames into a single full-page image.
- * Uses pixel-based overlap detection to prevent footer/content duplication.
- *
- * @param {Object} params
- * @param {string[]} params.frames - Array of data URLs for each captured frame
- * @param {number[]} params.scrollPositions - Actual scrollY for each frame
- * @param {number} params.viewportWidth - Viewport width in CSS pixels
- * @param {number} params.viewportHeight - Viewport height in CSS pixels
- * @param {number} params.totalHeight - Total page height in CSS pixels
- * @param {number} params.devicePixelRatio - Device pixel ratio
- * @returns {Promise<Object>} Success status and dimensions
+ * Stitch frames using scroll positions for exact placement.
+ * Each frame is drawn at scrollY * dpr on the canvas.
+ * Overlap is calculated from actual scroll positions, not pixels.
  */
 async function handleStitchImages({
   frames,
@@ -206,279 +252,185 @@ async function handleStitchImages({
       throw new Error("No frames to stitch");
     }
 
-    // Single frame — no stitching needed
+    const dpr = devicePixelRatio || 1;
+
+    // Single frame — just trim to page height
     if (frames.length === 1) {
       const img = await loadImage(frames[0]);
+      const canvasW = img.naturalWidth;
+      const canvasH = Math.min(img.naturalHeight, Math.round(totalHeight * dpr));
+
       const canvas = document.createElement("canvas");
-      canvas.width = img.naturalWidth;
-      // Trim to actual page height
-      const trimmedHeight = Math.min(img.naturalHeight, Math.round(totalHeight * devicePixelRatio));
-      canvas.height = trimmedHeight;
+      canvas.width = canvasW;
+      canvas.height = canvasH;
       const ctx = canvas.getContext("2d");
-      ctx.drawImage(img, 0, 0, img.naturalWidth, trimmedHeight, 0, 0, img.naturalWidth, trimmedHeight);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvasW, canvasH);
+      ctx.drawImage(img, 0, 0, canvasW, canvasH, 0, 0, canvasW, canvasH);
 
       stitchedCanvas = canvas;
-      lastResult = { width: canvas.width, height: canvas.height };
-
-      chrome.runtime.sendMessage({
-        type: "CAPTURE_COMPLETE",
-        width: canvas.width,
-        height: canvas.height,
-      }).catch(() => {});
-
-      return { success: true, width: canvas.width, height: canvas.height };
+      lastResult = { width: canvasW, height: canvasH };
+      notifyComplete();
+      return { success: true, width: canvasW, height: canvasH };
     }
 
-    // Load all frame images
-    console.log("[SnapScroll] Loading", frames.length, "frames for stitching...");
+    // Load all images
+    console.log("[SnapScroll] Loading", frames.length, "frames...");
     const images = [];
     for (let i = 0; i < frames.length; i++) {
       images.push(await loadImage(frames[i]));
     }
 
-    const framePixelW = images[0].naturalWidth;
-    const framePixelH = images[0].naturalHeight;
-    const dpr = devicePixelRatio || 1;
+    const frameW = images[0].naturalWidth;
+    const frameH = images[0].naturalHeight;
 
-    // Use a hidden canvas to read pixel data for overlap detection
-    const tempCanvas = document.createElement("canvas");
-    tempCanvas.width = framePixelW;
-    tempCanvas.height = framePixelH;
-    const tempCtx = tempCanvas.getContext("2d", { willReadFrequently: true });
-
-    /**
-     * Get a horizontal strip of pixel data from a frame.
-     * Used for overlap comparison — samples a thin row of pixels.
-     */
-    function getPixelStrip(img, yPx) {
-      tempCtx.clearRect(0, 0, tempCanvas.width, tempCanvas.height);
-      tempCtx.drawImage(img, 0, 0);
-      // Sample pixels at y position — use multiple rows for accuracy
-      const rows = [];
-      for (let dy = 0; dy < OVERLAP_DETECT_SAMPLE_SIZE && (yPx + dy) < framePixelH; dy++) {
-        try {
-          const row = tempCtx.getImageData(0, yPx + dy, framePixelW, 1).data;
-          rows.push(row);
-        } catch {
-          break;
-        }
-      }
-      return rows;
-    }
-
-    /**
-     * Compare two pixel strips and return a similarity score (0–1).
-     */
-    function compareStrips(stripA, stripB) {
-      if (stripA.length === 0 || stripB.length === 0) return 0;
-      const len = Math.min(stripA.length, stripB.length);
-      let matching = 0;
-      let total = 0;
-
-      // Sample every 4th pixel for performance (RGBA = 4 bytes per pixel)
-      const sampleStep = 16; // Check every 4th pixel
-
-      for (let r = 0; r < len; r++) {
-        const rowA = stripA[r];
-        const rowB = stripB[r];
-        const rowLen = Math.min(rowA.length, rowB.length);
-
-        for (let i = 0; i < rowLen; i += sampleStep) {
-          total++;
-          // Compare RGB (skip alpha for tolerance)
-          if (
-            Math.abs(rowA[i] - rowB[i]) < 10 &&
-            Math.abs(rowA[i + 1] - rowB[i + 1]) < 10 &&
-            Math.abs(rowA[i + 2] - rowB[i + 2]) < 10
-          ) {
-            matching++;
-          }
-        }
-      }
-
-      return total > 0 ? matching / total : 0;
-    }
-
-    /**
-     * Detect overlap between two adjacent frames by comparing
-     * the bottom of the previous frame with the top of the current frame.
-     *
-     * @returns {number} Overlap in device pixels
-     */
-    function detectOverlap(prevImg, currImg, prevScrollY, currScrollY) {
-      const expectedScrollDiff = Math.abs(currScrollY - prevScrollY);
-      const maxOverlapPx = Math.min(
-        Math.round(MAX_OVERLAP_CSS_PX * dpr),
-        framePixelH - 100 // always leave at least 100px of new content
-      );
-      const searchStartPx = Math.max(0, Math.round((expectedScrollDiff - 100) * dpr));
-
-      // Get reference strip from bottom of previous frame
-      const refStrip = getPixelStrip(prevImg, framePixelH - OVERLAP_DETECT_SAMPLE_SIZE);
-
-      // Search in current frame from top, starting where overlap likely begins
-      const step = Math.round(dpr * 2); // Search in 2 CSS-pixel increments
-
-      for (let y = Math.max(searchStartPx, 0); y < maxOverlapPx; y += step) {
-        const testStrip = getPixelStrip(currImg, y);
-        const similarity = compareStrips(refStrip, testStrip);
-
-        // 92% similarity = confident match
-        if (similarity >= 0.92) {
-          console.log(
-            `[SnapScroll] Overlap found at ${y}px (${Math.round(y / dpr)} CSS px), similarity: ${(similarity * 100).toFixed(1)}%`
-          );
-          // The overlap is the distance from top of current frame to the matching point
-          return y + OVERLAP_DETECT_SAMPLE_SIZE;
-        }
-      }
-
-      // No overlap detected — use expected offset from scroll positions
-      const expectedOverlap = Math.max(0, framePixelH - Math.round(expectedScrollDiff * dpr));
-      console.log(`[SnapScroll] No pixel overlap detected. Using expected offset: ${expectedOverlap}px`);
-      return Math.max(0, expectedOverlap);
-    }
-
-    // === STITCHING ===
-
-    // Calculate canvas height: use actual scroll positions to determine real page height
-    // The last frame's scrollY + viewportHeight should give us the true bottom
+    // Determine canvas dimensions from actual scroll positions
     const lastScrollY = scrollPositions[scrollPositions.length - 1] || 0;
-    const realContentHeight = Math.min(
-      totalHeight,
-      lastScrollY + viewportHeight
-    );
-    const canvasWidth = framePixelW;
-    const canvasHeight = Math.round(realContentHeight * dpr);
+    const canvasHeight = Math.round((lastScrollY + viewportHeight) * dpr);
+    const maxContentH = Math.round(totalHeight * dpr);
+    const finalCanvasH = Math.min(canvasHeight, maxContentH);
+
+    console.log("[SnapScroll] Canvas:", {
+      frameW, frameH,
+      canvasH: finalCanvasH,
+      lastScrollY,
+      viewportH: viewportHeight,
+    });
 
     const canvas = document.createElement("canvas");
-    canvas.width = canvasWidth;
-    canvas.height = canvasHeight;
+    canvas.width = frameW;
+    canvas.height = finalCanvasH;
     const ctx = canvas.getContext("2d");
 
     // White background
     ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+    ctx.fillRect(0, 0, frameW, finalCanvasH);
 
-    let currentY = 0; // Current draw position in device pixels
+    // === DRAW EACH FRAME ===
+    for (let i = 0; i < images.length; i++) {
+      const scrollY = scrollPositions[i] || (i * viewportHeight);
+      const destY = Math.round(scrollY * dpr); // Where on the canvas this frame's content starts
 
-    // Draw frame 0 at position 0
-    ctx.drawImage(images[0], 0, 0);
-    currentY = framePixelH;
-    console.log(`[SnapScroll] Frame 0: drawn at y=0, new currentY=${currentY}`);
+      // How much of this frame is new (not already covered by previous frames)?
+      // Previous frame covers up to scrollPositions[i-1] + viewportHeight
+      // This frame covers from scrollY to scrollY + viewportHeight
+      // New content starts at max(0, prevScrollEnd - scrollY) from the TOP of this frame
+      let sourceStartY = 0;
+      if (i > 0) {
+        const prevScrollEnd = scrollPositions[i - 1] + viewportHeight;
+        const overlap = prevScrollEnd - scrollY; // How many CSS pixels overlap
+        if (overlap > 0) {
+          sourceStartY = Math.round(overlap * dpr);
+        }
+      }
 
-    // Draw remaining frames with overlap detection
-    for (let i = 1; i < images.length; i++) {
-      const prevScrollY = scrollPositions[i - 1] || 0;
-      const currScrollY = scrollPositions[i] || (i * viewportHeight);
+      // Source region: from sourceStartY to bottom of frame
+      const sourceH = frameH - sourceStartY;
 
-      // Detect overlap between previous frame's bottom and current frame's top
-      const overlapPx = detectOverlap(images[i - 1], images[i], prevScrollY, currScrollY);
+      // Destination: draw at destY + sourceStartY? No.
+      // The new content in this frame starts at destY + (overlap in pixels)
+      // Actually: destY is where this frame's content starts on the page.
+      // Content already drawn covers up to scrollPositions[i-1] + viewportHeight
+      // So new content starts at: Math.round((scrollPositions[i-1] + viewportHeight) * dpr)
+      let drawDestY;
+      if (i === 0) {
+        drawDestY = 0; // First frame starts at top
+      } else {
+        const prevContentEnd = Math.round((scrollPositions[i - 1] + viewportHeight) * dpr);
+        drawDestY = Math.min(prevContentEnd, finalCanvasH);
+      }
 
-      // Calculate where to draw this frame
-      const drawY = currentY - overlapPx;
+      // How much can we actually draw on the canvas?
+      const remainingCanvas = finalCanvasH - drawDestY;
 
-      // Only draw the new (non-overlapping) portion
-      const sourceY = overlapPx;
-      const sourceH = framePixelH - overlapPx;
-      const destH = Math.min(sourceH, canvasHeight - drawY);
+      if (remainingCanvas <= 0) {
+        console.log(`[SnapScroll] Frame ${i}: canvas full, skipping`);
+        continue;
+      }
 
-      if (destH > 0 && drawY >= 0) {
+      // Draw as much as fits
+      const drawH = Math.min(sourceH, remainingCanvas);
+
+      if (drawH > 0) {
         ctx.drawImage(
           images[i],
-          0, sourceY, framePixelW, sourceH,
-          0, drawY, framePixelW, destH
+          0, sourceStartY, frameW, drawH,   // Source: skip overlap
+          0, drawDestY, frameW, drawH       // Dest: draw at correct position
         );
-        currentY = drawY + destH;
         console.log(
-          `[SnapScroll] Frame ${i}: overlap=${overlapPx}px, drawn at y=${drawY}, sourceY=${sourceY}, destH=${destH}, new currentY=${currentY}`
+          `[SnapScroll] Frame ${i}: scrollY=${scrollY}, srcY=${sourceStartY}, srcH=${drawH}, destY=${drawDestY}, drawH=${drawH}`
         );
-      } else {
-        console.log(`[SnapScroll] Frame ${i}: skipped (drawY=${drawY}, destH=${destH})`);
       }
     }
 
-    // === TRIM CANVAS ===
-    // Find the actual content height by scanning from the bottom
-    // (removes any trailing white space below the real content)
-    const trimmedHeight = findContentBottom(ctx, canvasWidth, canvasHeight);
-    if (trimmedHeight < canvasHeight) {
-      console.log(`[SnapScroll] Trimming canvas: ${canvasHeight} → ${trimmedHeight}px`);
-      const trimmedCanvas = document.createElement("canvas");
-      trimmedCanvas.width = canvasWidth;
-      trimmedCanvas.height = trimmedHeight;
-      const trimmedCtx = trimmedCanvas.getContext("2d");
-      trimmedCtx.drawImage(canvas, 0, 0, canvasWidth, trimmedHeight, 0, 0, canvasWidth, trimmedHeight);
-
-      // Free the old canvas memory
+    // === LIGHT TRIMMING: only remove trailing white space ===
+    const trimmedH = trimTrailingWhitespace(ctx, frameW, finalCanvasH, dpr);
+    if (trimmedH < finalCanvasH) {
+      console.log(`[SnapScroll] Trimmed: ${finalCanvasH} → ${trimmedH}px`);
+      const trimCanvas = document.createElement("canvas");
+      trimCanvas.width = frameW;
+      trimCanvas.height = trimmedH;
+      const trimCtx = trimCanvas.getContext("2d");
+      trimCtx.drawImage(canvas, 0, 0, frameW, trimmedH, 0, 0, frameW, trimmedH);
       canvas.width = 0;
       canvas.height = 0;
-
-      stitchedCanvas = trimmedCanvas;
-      lastResult = { width: canvasWidth, height: trimmedHeight };
+      stitchedCanvas = trimCanvas;
+      lastResult = { width: frameW, height: trimmedH };
     } else {
       stitchedCanvas = canvas;
-      lastResult = { width: canvasWidth, height: canvasHeight };
+      lastResult = { width: frameW, height: finalCanvasH };
     }
 
-    // Free temp canvas
-    tempCanvas.width = 0;
-    tempCanvas.height = 0;
+    notifyComplete();
+    console.log(`[SnapScroll] Done: ${lastResult.width}×${lastResult.height}px`);
 
-    chrome.runtime.sendMessage({
-      type: "CAPTURE_COMPLETE",
-      width: lastResult.width,
-      height: lastResult.height,
-    }).catch(() => {});
-
-    console.log(`[SnapScroll] Stitching complete: ${lastResult.width}×${lastResult.height}px`);
-
-    return {
-      success: true,
-      width: lastResult.width,
-      height: lastResult.height,
-    };
+    return { success: true, width: lastResult.width, height: lastResult.height };
   } catch (err) {
     console.error("[SnapScroll] Stitching failed:", err);
-    chrome.runtime.sendMessage({
-      type: "CAPTURE_ERROR",
-      error: err.message,
-    }).catch(() => {});
-
+    chrome.runtime.sendMessage({ type: "CAPTURE_ERROR", error: err.message }).catch(() => {});
     return { success: false, error: err.message };
   }
 }
 
 /**
- * Find the last row of non-white content in the canvas.
- * Scans from bottom to top to determine where real content ends.
- *
- * @param {CanvasRenderingContext2D} ctx - Canvas 2D context
- * @param {number} width - Canvas width
- * @param {number} height - Canvas height
- * @returns {number} Trimmed height in pixels
+ * Trim ONLY trailing completely-white rows from the bottom.
+ * Very conservative — only removes blank space, never content.
  */
-function findContentBottom(ctx, width, height) {
-  const sampleInterval = Math.max(1, Math.round(2 * (window.devicePixelRatio || 1)));
+function trimTrailingWhitespace(ctx, width, height, dpr) {
+  // Don't trim more than 2 viewport heights of white space
+  const maxTrim = Math.round(2 * (window.innerHeight || 900) * dpr);
+  const scanStep = Math.max(1, Math.round(dpr * 4)); // Scan every 4 CSS px
 
-  for (let y = height - 1; y >= 0; y -= sampleInterval) {
-    const imageData = ctx.getImageData(0, y, Math.min(width, 400), 1);
+  let lastContentRow = height;
+
+  for (let y = height - 1; y >= Math.max(0, height - maxTrim); y -= scanStep) {
+    const sampleWidth = Math.min(width, 800);
+    const imageData = ctx.getImageData(0, y, sampleWidth, 1);
     const data = imageData.data;
+    let hasContent = false;
 
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-
-      // If pixel is not white (or near-white)
-      if (r < 250 || g < 250 || b < 250) {
-        // Found content — return the height including this row + some padding
-        return Math.min(height, y + Math.round(sampleInterval * 4));
+    for (let i = 0; i < data.length; i += 16) { // Sample every 4th pixel
+      if (data[i] < 248 || data[i + 1] < 248 || data[i + 2] < 248) {
+        hasContent = true;
+        break;
       }
+    }
+
+    if (hasContent) {
+      lastContentRow = y + scanStep * 2; // Add small padding
+      break;
     }
   }
 
-  return height; // All white, don't trim
+  return Math.max(Math.round(height * 0.5), Math.min(height, lastContentRow)); // Never trim more than half
+}
+
+function notifyComplete() {
+  chrome.runtime.sendMessage({
+    type: "CAPTURE_COMPLETE",
+    width: lastResult.width,
+    height: lastResult.height,
+  }).catch(() => {});
 }
 
 /* ========================================================================
@@ -490,16 +442,13 @@ async function handleTriggerDownload({ format, filename }) {
     if (!stitchedCanvas) {
       throw new Error("No captured image. Please capture again.");
     }
-
     if (format === "pdf") {
       await downloadAsPdf(filename);
     } else {
       await downloadCanvasAsPng(stitchedCanvas, filename);
     }
-
     return { success: true, filename };
   } catch (err) {
-    console.error("[SnapScroll] Download failed:", err);
     return { success: false, error: err.message };
   }
 }
@@ -507,71 +456,55 @@ async function handleTriggerDownload({ format, filename }) {
 function downloadCanvasAsPng(canvas, filename) {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
-      if (!blob) {
-        reject(new Error("Failed to create image blob."));
-        return;
-      }
-
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename || `snapscroll-${Date.now()}.png`;
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.click();
-
-      setTimeout(() => {
-        URL.revokeObjectURL(url);
-        document.body.removeChild(link);
-        resolve();
-      }, 1000);
+      if (!blob) { reject(new Error("Blob creation failed")); return; }
+      triggerDownload(blob, filename || `snapscroll-${Date.now()}.png`);
+      resolve();
     }, "image/png");
   });
 }
 
 async function downloadAsPdf(filename) {
-  if (!stitchedCanvas) throw new Error("No captured image.");
+  if (!stitchedCanvas) throw new Error("No image");
 
-  const imgWidth = stitchedCanvas.width;
-  const imgHeight = stitchedCanvas.height;
+  const w = stitchedCanvas.width;
+  const h = stitchedCanvas.height;
 
   const jpegBlob = await new Promise((resolve, reject) => {
     stitchedCanvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error("JPEG conversion failed"))),
+      (b) => b ? resolve(b) : reject(new Error("JPEG failed")),
       "image/jpeg",
       PDF_JPEG_QUALITY
     );
   });
 
-  const arrayBuffer = await jpegBlob.arrayBuffer();
-  const uint8Array = new Uint8Array(arrayBuffer);
-  let binaryString = "";
-  const chunkSize = 8192;
-  for (let i = 0; i < uint8Array.length; i += chunkSize) {
-    const chunk = uint8Array.subarray(i, Math.min(i + chunkSize, uint8Array.length));
-    binaryString += String.fromCharCode(...chunk);
+  const buf = await jpegBlob.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < u8.length; i += 8192) {
+    const chunk = u8.subarray(i, Math.min(i + 8192, u8.length));
+    bin += String.fromCharCode(...chunk);
   }
-  const jpegBase64 = btoa(binaryString);
+  const b64 = btoa(bin);
+  const pdfB64 = buildPdf(b64, w, h);
 
-  const pdfBase64 = buildPdf(jpegBase64, imgWidth, imgHeight);
-  const pdfBytes = atob(pdfBase64);
-  const pdfUint8 = new Uint8Array(pdfBytes.length);
-  for (let i = 0; i < pdfBytes.length; i++) {
-    pdfUint8[i] = pdfBytes.charCodeAt(i);
-  }
-  const pdfBlob = new Blob([pdfUint8], { type: "application/pdf" });
+  const pdfBytes = atob(pdfB64);
+  const pdfU8 = new Uint8Array(pdfBytes.length);
+  for (let i = 0; i < pdfBytes.length; i++) pdfU8[i] = pdfBytes.charCodeAt(i);
 
-  const url = URL.createObjectURL(pdfBlob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename || `snapscroll-${Date.now()}.pdf`;
-  link.style.display = "none";
-  document.body.appendChild(link);
-  link.click();
+  triggerDownload(new Blob([pdfU8], { type: "application/pdf" }), filename || `snapscroll-${Date.now()}.pdf`);
+}
 
+function triggerDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
   setTimeout(() => {
     URL.revokeObjectURL(url);
-    document.body.removeChild(link);
+    document.body.removeChild(a);
   }, 1000);
 }
 
@@ -579,81 +512,44 @@ async function downloadAsPdf(filename) {
    PDF BUILDER
    ======================================================================== */
 
-function buildPdf(base64Image, imgWidth, imgHeight) {
-  const pageW = 595.28;
-  const pageH = 841.89;
-  const margin = 36;
+function buildPdf(base64Img, imgW, imgH) {
+  const pW = 595.28, pH = 841.89, m = 36;
+  const cW = pW - 2 * m, cH = pH - 2 * m;
+  const s = cW / imgW, sW = imgW * s, sH = imgH * s;
+  const pages = Math.max(1, Math.ceil(sH / cH));
 
-  const contentW = pageW - 2 * margin;
-  const contentH = pageH - 2 * margin;
-  const scale = contentW / imgWidth;
-  const scaledW = imgWidth * scale;
-  const scaledH = imgHeight * scale;
-  const pages = Math.max(1, Math.ceil(scaledH / contentH));
+  let objs = [], n = 1;
 
-  let objects = [];
-  let objNum = 1;
+  const imgN = n++;
+  objs.push(`${imgN} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgW} /Height ${imgH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${base64Img.length} >>\nstream\n${base64Img}\nendstream\nendobj`);
 
-  const imgObjNum = objNum++;
-  objects.push(
-    `${imgObjNum} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${imgWidth} /Height ${imgHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${base64Image.length} >>\nstream\n${base64Image}\nendstream\nendobj`
-  );
-
-  let pageRefs = [];
-
+  let pRefs = [];
   for (let i = 0; i < pages; i++) {
-    const resNum = objNum++;
-    objects.push(
-      `${resNum} 0 obj\n<< /XObject << /Im1 ${imgObjNum} 0 R >> >>\nendobj`
-    );
-
-    const drawH = Math.min(contentH, scaledH - i * contentH);
-    const stream = `q ${scaledW} 0 0 ${drawH} ${margin} ${margin + contentH - drawH} cm /Im1 Do Q`;
-    const contentNum = objNum++;
-    objects.push(
-      `${contentNum} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj`
-    );
-
-    const pageNum = objNum++;
-    pageRefs.push(pageNum);
-    objects.push(
-      `${pageNum} 0 obj\n<< /Type /Page /Parent 0 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Contents ${contentNum} 0 R /Resources ${resNum} 0 R >>\nendobj`
-    );
+    const rN = n++;
+    objs.push(`${rN} 0 obj\n<< /XObject << /Im1 ${imgN} 0 R >> >>\nendobj`);
+    const dH = Math.min(cH, sH - i * cH);
+    const stream = `q ${sW} 0 0 ${dH} ${m} ${m + cH - dH} cm /Im1 Do Q`;
+    const cN = n++;
+    objs.push(`${cN} 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}\nendstream\nendobj`);
+    const pN = n++;
+    pRefs.push(pN);
+    objs.push(`${pN} 0 obj\n<< /Type /Page /Parent 0 0 R /MediaBox [0 0 ${pW} ${pH}] /Contents ${cN} 0 R /Resources ${rN} 0 R >>\nendobj`);
   }
 
-  const pagesNum = objNum++;
-  const kids = pageRefs.map((r) => `${r} 0 R`).join(" ");
-  objects.push(
-    `${pagesNum} 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${pages} >>\nendobj`
-  );
-
-  const catNum = objNum++;
-  objects.push(
-    `${catNum} 0 obj\n<< /Type /Catalog /Pages ${pagesNum} 0 R >>\nendobj`
-  );
-
-  // Fix Parent references
-  objects = objects.map((obj) =>
-    obj.replace(/\/Parent \d+ 0 R/, `/Parent ${pagesNum} 0 R`)
-  );
+  const pgN = n++;
+  objs.push(`${pgN} 0 obj\n<< /Type /Pages /Kids [${pRefs.map(r => r + " 0 R").join(" ")}] /Count ${pages} >>\nendobj`);
+  const catN = n++;
+  objs.push(`${catN} 0 obj\n<< /Type /Catalog /Pages ${pgN} 0 R >>\nendobj`);
+  objs = objs.map(o => o.replace(/\/Parent \d+ 0 R/, `/Parent ${pgN} 0 R`));
 
   let pdf = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
-  let offsets = [];
+  let offs = [];
+  for (const o of objs) { offs.push(pdf.length); pdf += o + "\n"; }
 
-  for (const obj of objects) {
-    offsets.push(pdf.length);
-    pdf += obj + "\n";
-  }
-
-  const xrefOffset = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n`;
-  pdf += `0000000000 65535 f \n`;
-  for (const off of offsets) {
-    pdf += String(off).padStart(10, "0") + " 00000 n \n";
-  }
-
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root ${catNum} 0 R >>\n`;
-  pdf += `startxref\n${xrefOffset}\n%%EOF\n`;
+  const xOff = pdf.length;
+  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offs) pdf += String(off).padStart(10, "0") + " 00000 n \n";
+  pdf += `trailer\n<< /Size ${objs.length + 1} /Root ${catN} 0 R >>\nstartxref\n${xOff}\n%%EOF\n`;
 
   return btoa(unescape(encodeURIComponent(pdf)));
 }
@@ -666,7 +562,7 @@ function loadImage(dataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error("Failed to load image frame"));
+    img.onerror = () => reject(new Error("Failed to load frame"));
     img.src = dataUrl;
   });
 }

@@ -1,19 +1,17 @@
 /**
  * background.js — Service Worker for SnapScroll
  *
- * Responsibilities:
- * - Listens for the keyboard shortcut command
- * - Coordinates the capture workflow between popup and content script
- * - Ensures content script is injected before sending messages
- * - Tracks ACTUAL scroll positions for accurate stitching
- * - Relays download requests to content script (avoids large data URLs in messages)
+ * Production-ready capture engine with:
+ * - Pre-scroll to trigger lazy loading before measurement
+ * - Actual scroll position tracking for precise stitching
+ * - Robust frame count calculation
+ * - Proper handling of last frame
  */
 
 /* ========================================================================
    STATE
    ======================================================================== */
 
-/** Active capture state per tab */
 const captureState = new Map();
 
 /* ========================================================================
@@ -45,19 +43,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 /* ========================================================================
-   COMMAND HANDLER (keyboard shortcut)
+   COMMAND HANDLER
    ======================================================================== */
 
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== "capture-full-page") return;
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.id) return;
-
-  if (!tab.url || !tab.url.startsWith("http")) {
-    console.warn("[SnapScroll] Cannot capture non-HTTP pages.");
-    return;
-  }
+  if (!tab || !tab.id || !tab.url?.startsWith("http")) return;
 
   try {
     await initiateCapture(tab.id, tab.windowId);
@@ -70,33 +63,23 @@ chrome.commands.onCommand.addListener(async (command) => {
    CONTENT SCRIPT INJECTION
    ======================================================================== */
 
-/**
- * Ensure the content script is injected and ready in the given tab.
- */
 async function ensureContentScript(tabId) {
   try {
     const response = await chrome.tabs.sendMessage(tabId, { type: "PING" });
     if (response && response.pong) return true;
-  } catch {
-    // Not loaded yet
-  }
+  } catch { /* not loaded */ }
 
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["content.js"],
     });
-    await delay(200);
-
+    await delay(300);
     const response = await chrome.tabs.sendMessage(tabId, { type: "PING" });
-    if (response && response.pong) {
-      console.log("[SnapScroll] Content script injected.");
-      return true;
-    }
-    throw new Error("Content script did not respond after injection.");
+    if (response && response.pong) return true;
+    throw new Error("No response after injection");
   } catch (err) {
-    console.error("[SnapScroll] Failed to inject content script:", err);
-    throw new Error("Could not inject content script. Please refresh the page and try again.");
+    throw new Error("Could not inject content script. Refresh the page and try again.");
   }
 }
 
@@ -104,12 +87,8 @@ async function ensureContentScript(tabId) {
    CORE CAPTURE WORKFLOW
    ======================================================================== */
 
-/**
- * Initiate a full-page capture for the given tab.
- */
 async function initiateCapture(tabId, windowId) {
   if (captureState.has(tabId)) {
-    console.warn("[SnapScroll] Capture already in progress for tab", tabId);
     return { success: false, error: "Capture already in progress" };
   }
 
@@ -117,21 +96,27 @@ async function initiateCapture(tabId, windowId) {
     tabId,
     windowId,
     frames: [],
-    scrollPositions: [], // Track ACTUAL scrollY for each frame
-    status: "initiating",
+    scrollPositions: [],
+    status: "preparing",
     startTime: Date.now(),
   };
   captureState.set(tabId, state);
-
   broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
 
   try {
     await ensureContentScript(tabId);
 
-    const response = await chrome.tabs.sendMessage(tabId, {
-      type: "MEASURE_PAGE",
+    // === STEP 1: Pre-scroll to bottom to trigger lazy loading ===
+    broadcastToPopup({
+      type: "CAPTURE_STATUS",
+      state: { ...serializeState(state), status: "preparing" },
     });
 
+    await chrome.tabs.sendMessage(tabId, { type: "PRE_SCROLL_EXPAND" });
+    await delay(1500); // Wait for lazy content to load
+
+    // === STEP 2: Measure the FULL page (after lazy load) ===
+    const response = await chrome.tabs.sendMessage(tabId, { type: "MEASURE_PAGE" });
     if (!response || response.error) {
       throw new Error(response?.error || "Failed to measure page");
     }
@@ -140,103 +125,103 @@ async function initiateCapture(tabId, windowId) {
     state.viewportHeight = response.viewportHeight;
     state.viewportWidth = response.viewportWidth;
     state.devicePixelRatio = response.devicePixelRatio || 1;
+
+    // Calculate how many frames we need
+    // We capture viewportHeight per frame, last frame may be partial
     state.scrollStep = response.viewportHeight;
-    state.totalFrames = Math.ceil(
-      response.totalHeight / response.viewportHeight
-    );
+    state.totalFrames = Math.ceil(state.totalHeight / state.viewportHeight);
+
+    console.log("[SnapScroll] Page:", {
+      totalH: state.totalHeight,
+      viewH: state.viewportHeight,
+      viewW: state.viewportWidth,
+      dpr: state.devicePixelRatio,
+      frames: state.totalFrames,
+    });
 
     broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
 
-    await captureNextFrame(tabId);
+    // === STEP 3: Scroll to top and begin capture ===
+    await chrome.tabs.sendMessage(tabId, { type: "SCROLL_TO", y: 0 });
+    await delay(500); // Wait for scroll + render
+
+    // Start capture loop
+    await captureLoop(tabId);
   } catch (err) {
     state.status = "error";
     state.error = err.message;
     captureState.delete(tabId);
-    broadcastToPopup({
-      type: "CAPTURE_STATUS",
-      state: serializeState(state),
-    });
-    console.error("[SnapScroll] Capture initiation failed:", err);
+    broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
+    console.error("[SnapScroll] Init failed:", err);
   }
 }
 
 /**
- * Capture a single frame of the current viewport.
- * Tracks actual scroll positions for accurate overlap detection during stitching.
+ * Capture loop: scrolls and captures frame by frame.
  */
-async function captureNextFrame(tabId) {
+async function captureLoop(tabId) {
   const state = captureState.get(tabId);
   if (!state || state.status === "error") return;
 
   try {
-    // First frame: scroll to absolute top
-    if (state.frames.length === 0) {
+    for (let i = 0; i < state.totalFrames; i++) {
+      if (!captureState.has(tabId)) break; // cancelled
+
+      const targetY = i * state.scrollStep;
+
+      // Scroll to target position
       const scrollResp = await chrome.tabs.sendMessage(tabId, {
         type: "SCROLL_TO",
-        y: 0,
+        y: targetY,
       });
-      // Record actual scroll position
-      state.scrollPositions.push(scrollResp?.scrollY || 0);
-      await delay(300);
-    }
+      const actualScrollY = scrollResp?.scrollY ?? targetY;
 
-    // Hide scrollbars before capture
-    await chrome.tabs.sendMessage(tabId, { type: "PRE_CAPTURE" });
-    await delay(100);
+      // Wait for render and lazy content
+      await delay(500);
 
-    // Capture the visible tab
-    const dataUrl = await chrome.tabs.captureVisibleTab(state.windowId, {
-      format: "png",
-    });
+      // Hide scrollbars and fixed elements before capture
+      await chrome.tabs.sendMessage(tabId, { type: "PRE_CAPTURE" });
+      await delay(150);
 
-    state.frames.push(dataUrl);
-    state.status = "capturing";
-    state.currentFrame = state.frames.length;
+      // Capture the visible tab
+      const dataUrl = await chrome.tabs.captureVisibleTab(state.windowId, {
+        format: "png",
+      });
 
-    broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
+      // Record frame and actual scroll position
+      state.frames.push(dataUrl);
+      state.scrollPositions.push(actualScrollY);
+      state.status = "capturing";
+      state.currentFrame = i + 1;
 
-    // Restore page UI
-    await chrome.tabs.sendMessage(tabId, { type: "POST_CAPTURE" });
+      console.log(`[SnapScroll] Frame ${i + 1}/${state.totalFrames}: scrollY=${actualScrollY}`);
 
-    // Check if we've captured the entire page
-    const lastScrollY = state.scrollPositions[state.scrollPositions.length - 1] || 0;
-    const maxCaptured = lastScrollY + state.viewportHeight;
-
-    if (maxCaptured >= state.totalHeight || state.frames.length >= state.totalFrames) {
-      // Done — send frames + actual scroll positions to content script
-      state.status = "stitching";
       broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
 
-      await chrome.tabs.sendMessage(tabId, {
-        type: "STITCH_IMAGES",
-        frames: state.frames,
-        scrollPositions: state.scrollPositions,
-        viewportWidth: state.viewportWidth,
-        viewportHeight: state.viewportHeight,
-        totalHeight: state.totalHeight,
-        devicePixelRatio: state.devicePixelRatio,
-      });
-
-      return;
+      // Restore page
+      await chrome.tabs.sendMessage(tabId, { type: "POST_CAPTURE" });
     }
 
-    // Scroll to next position
-    const nextY = state.frames.length * state.scrollStep;
-    const scrollResp = await chrome.tabs.sendMessage(tabId, {
-      type: "SCROLL_TO",
-      y: nextY,
-    });
-    // Record the ACTUAL scroll position (browser may not scroll exactly)
-    state.scrollPositions.push(scrollResp?.scrollY || nextY);
-    await delay(400);
+    // === ALL FRAMES CAPTURED — stitch them ===
+    state.status = "stitching";
+    broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
 
-    await captureNextFrame(tabId);
+    await chrome.tabs.sendMessage(tabId, {
+      type: "STITCH_IMAGES",
+      frames: state.frames,
+      scrollPositions: state.scrollPositions,
+      viewportWidth: state.viewportWidth,
+      viewportHeight: state.viewportHeight,
+      totalHeight: state.totalHeight,
+      devicePixelRatio: state.devicePixelRatio,
+    });
+
   } catch (err) {
     state.status = "error";
     state.error = err.message;
     captureState.delete(tabId);
     broadcastToPopup({ type: "CAPTURE_STATUS", state: serializeState(state) });
-    console.error("[SnapScroll] Frame capture failed:", err);
+    console.error("[SnapScroll] Capture loop failed:", err);
   }
 }
 
@@ -245,9 +230,7 @@ async function captureNextFrame(tabId) {
    ======================================================================== */
 
 async function handleStartCapture(message, sender, sendResponse) {
-  const tabId = message.tabId;
-  const windowId = message.windowId;
-  const result = await initiateCapture(tabId, windowId);
+  const result = await initiateCapture(message.tabId, message.windowId);
   sendResponse(result || { success: true });
 }
 
@@ -258,13 +241,11 @@ function handleCaptureComplete(message, sendResponse) {
     state.resultWidth = message.width;
     state.resultHeight = message.height;
   }
-
   broadcastToPopup({
     type: "CAPTURE_COMPLETE",
     width: message.width,
     height: message.height,
   });
-
   sendResponse({ success: true });
 }
 
@@ -282,22 +263,19 @@ function handleCaptureError(message, sendResponse) {
 async function handleDownloadFile(message, sendResponse) {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.id) {
+    if (!tab?.id) {
       sendResponse({ success: false, error: "No active tab." });
       return;
     }
-
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const filename = message.format === "pdf"
       ? `snapscroll-${timestamp}.pdf`
       : `snapscroll-${timestamp}.png`;
-
     const response = await chrome.tabs.sendMessage(tab.id, {
       type: "TRIGGER_DOWNLOAD",
       format: message.format,
       filename,
     });
-
     sendResponse(response);
   } catch (err) {
     sendResponse({ success: false, error: err.message });
@@ -305,8 +283,7 @@ async function handleDownloadFile(message, sendResponse) {
 }
 
 function handleGetStatus(sender, sendResponse) {
-  const tabId = sender.tab?.id;
-  const state = captureState.get(tabId);
+  const state = captureState.get(sender.tab?.id);
   sendResponse(state ? serializeState(state) : { status: "idle" });
 }
 

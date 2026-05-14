@@ -195,6 +195,11 @@ function handleMessage(message) {
  */
 function handleCaptureStatus(state) {
   switch (state.status) {
+    case "preparing":
+      showState("capturing");
+      updateProgress(0, "Expanding page & detecting content...");
+      break;
+
     case "initiating":
       showState("capturing");
       updateProgress(0, "Preparing page...");
